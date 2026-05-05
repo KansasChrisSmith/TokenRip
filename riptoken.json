@@ -1,0 +1,246 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+
+"metadata": {
+    "description": "Logic App – Device inactivity report with email notification",
+    "disclaimer": "THIS SAMPLE CODE IS PROVIDED FOR THE PURPOSE OF ILLUSTRATION ONLY AND IS NOT INTENDED TO BE USED IN A PRODUCTION ENVIRONMENT. THIS SAMPLE CODE AND ANY RELATED INFORMATION ARE PROVIDED \"AS IS\" WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE IMPLIED WARRANTIES OF MERCHANTABILITY AND/OR FITNESS FOR A PARTICULAR PURPOSE.\n\nMicrosoft grants you a nonexclusive, royalty-free right to use and modify the Sample Code and to reproduce and distribute the object code form of the Sample Code, provided that you agree:\n(i) not to use Microsoft’s name, logo, or trademarks to market your software product in which the Sample Code is embedded;\n(ii) to include a valid copyright notice on your software product in which the Sample Code is embedded; and\n(iii) to indemnify, hold harmless, and defend Microsoft and its suppliers from and against any claims or lawsuits, including attorneys’ fees, that arise or result from the use or distribution of the Sample Code."
+  },
+
+  "parameters": {
+    "logicAppName": {
+      "type": "string"
+    },
+    "groupId": {
+      "type": "string"
+    },
+    "recurrenceFrequency": {
+      "type": "string",
+      "defaultValue": "Day",
+      "allowedValues": [
+        "Minute",
+        "Hour",
+        "Day",
+        "Week",
+        "Month"
+      ]
+    },
+    "recurrenceInterval": {
+      "type": "int",
+      "defaultValue": 1
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2019-05-01",
+      "name": "[parameters('logicAppName')]",
+      "location": "[resourceGroup().location]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "properties": {
+        "state": "Enabled",
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "groupId": { "type": "String" }
+          },
+          "triggers": {
+            "Recurrence": {
+              "type": "Recurrence",
+              "recurrence": {
+                "frequency": "[parameters('recurrenceFrequency')]",
+                "interval": "[parameters('recurrenceInterval')]"
+              }
+            }
+          },
+          "actions": {
+
+            "Initialize_NextLink": {
+              "type": "InitializeVariable",
+              "inputs": {
+                "variables": [
+                  {
+                    "name": "nextLink",
+                    "type": "String",
+                    "value": "@{concat('https://graph.microsoft.com/v1.0/groups/', parameters('groupId'), '/transitiveMembers/microsoft.graph.user?$select=id&$top=999')}"
+                  }
+                ]
+              }
+            },
+
+            "Initialize_Batch": {
+              "runAfter": {
+                "Initialize_NextLink": [ "Succeeded" ]
+              },
+              "type": "InitializeVariable",
+              "inputs": {
+                "variables": [
+                  { "name": "batch", "type": "Array", "value": [] },
+                  { "name": "counter", "type": "Integer", "value": 0 }
+                ]
+              }
+            },
+
+            "Loop_Pages": {
+              "runAfter": {
+                "Initialize_Batch": [ "Succeeded" ]
+              },
+              "type": "Until",
+              "expression": "@equals(variables('nextLink'), '')",
+              "limit": {
+                "count": 5000,
+                "timeout": "PT6H"
+              },
+              "actions": {
+
+                "Get_Users": {
+                  "type": "Http",
+                  "inputs": {
+                    "method": "GET",
+                    "uri": "@variables('nextLink')",
+                    "authentication": {
+                      "type": "ManagedServiceIdentity",
+                      "audience": "https://graph.microsoft.com"
+                    }
+                  }
+                },
+
+                "ForEach_User": {
+                  "runAfter": {
+                    "Get_Users": [ "Succeeded" ]
+                  },
+                  "type": "Foreach",
+                  "foreach": "@body('Get_Users')?['value']",
+                  "actions": {
+
+                    "Increment": {
+                      "type": "IncrementVariable",
+                      "inputs": {
+                        "name": "counter",
+                        "value": 1
+                      }
+                    },
+
+                    "Add_To_Batch": {
+                      "runAfter": {
+                        "Increment": [ "Succeeded" ]
+                      },
+                      "type": "AppendToArrayVariable",
+                      "inputs": {
+                        "name": "batch",
+                        "value": {
+                          "id": "@{string(variables('counter'))}",
+                          "method": "POST",
+                          "url": "@{concat('/users/', items('ForEach_User')?['id'], '/revokeSignInSessions')}"
+                        }
+                      }
+                    },
+
+                    "If_Batch_Full": {
+                      "runAfter": {
+                        "Add_To_Batch": [ "Succeeded" ]
+                      },
+                      "type": "If",
+                      "expression": "@equals(length(variables('batch')), 20)",
+                      "actions": {
+
+                        "Send_Batch": {
+                          "type": "Http",
+                          "inputs": {
+                            "method": "POST",
+                            "uri": "https://graph.microsoft.com/v1.0/$batch",
+                            "headers": {
+                              "Content-Type": "application/json"
+                            },
+                            "body": {
+                              "requests": "@variables('batch')"
+                            },
+                            "authentication": {
+                              "type": "ManagedServiceIdentity",
+                              "audience": "https://graph.microsoft.com"
+                            }
+                          }
+                        },
+
+                        "Reset_Batch": {
+                          "runAfter": {
+                            "Send_Batch": [ "Succeeded", "Failed" ]
+                          },
+                          "type": "SetVariable",
+                          "inputs": {
+                            "name": "batch",
+                            "value": []
+                          }
+                        },
+
+                        "Reset_Counter": {
+                          "runAfter": {
+                            "Reset_Batch": [ "Succeeded" ]
+                          },
+                          "type": "SetVariable",
+                          "inputs": {
+                            "name": "counter",
+                            "value": 0
+                          }
+                        }
+                      }
+                    }
+
+                  }
+                },
+
+                "Send_Remaining": {
+                  "runAfter": {
+                    "ForEach_User": [ "Succeeded" ]
+                  },
+                  "type": "If",
+                  "expression": "@greater(length(variables('batch')), 0)",
+                  "actions": {
+                    "Send_Last": {
+                      "type": "Http",
+                      "inputs": {
+                        "method": "POST",
+                        "uri": "https://graph.microsoft.com/v1.0/$batch",
+                        "headers": {
+                          "Content-Type": "application/json"
+                        },
+                        "body": {
+                          "requests": "@variables('batch')"
+                        },
+                        "authentication": {
+                          "type": "ManagedServiceIdentity",
+                          "audience": "https://graph.microsoft.com"
+                        }
+                      }
+                    }
+                  }
+                },
+
+                "Set_Next": {
+                  "runAfter": {
+                    "Send_Remaining": [ "Succeeded" ]
+                  },
+                  "type": "SetVariable",
+                  "inputs": {
+                    "name": "nextLink",
+                    "value": "@coalesce(body('Get_Users')?['@odata.nextLink'], '')"
+                  }
+                }
+
+              }
+            }
+
+          }
+        },
+        "parameters": {
+          "groupId": {
+            "value": "[parameters('groupId')]"
+          }
+        }
+      }
+    }
+  ]
+}
